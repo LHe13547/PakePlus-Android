@@ -380,6 +380,9 @@ window.onerror=function(msg,src,ln,col,err){
   try{
     var m=String(msg||"");
     if(/^script error\.?$/i.test(m)||!ln)return true;
+    /* JSONP 回调名“未定义”是请求竞态噪音：超时后浏览器仍可能执行迟到的脚本，
+       而回调已被收掉。取数层自己有超时兜底，这类错不上屏打扰用户。 */
+    if(/is not defined/i.test(m)&&/(__r[0-9a-z]*|emcb[0-9a-z]*|lhbcb[0-9a-z]*|hs_[0-9a-z_]+)/i.test(m))return true;
     var n=document.getElementById("errbar")||document.getElementById("notice");
     if(!n)return false;
     var box=document.getElementById("errbar");
@@ -433,7 +436,10 @@ function jsonp(url,ms){
     s.charset="utf-8";
     s.async=true;
     var done=false;
-    function clean(){clearTimeout(tm);try{delete window[name];}catch(e){window[name]=undefined;}if(s.parentNode)s.parentNode.removeChild(s);}
+    /* 不要把回调立刻 delete：超时或 onload 抢在前面时，script 已排队仍会执行，
+       回调被删就会抛 ReferenceError（file:// 下直接弹“脚本报错”）。
+       先置成空函数占位，两分钟后再清。 */
+    function clean(){clearTimeout(tm);window[name]=function(){};setTimeout(function(){try{delete window[name];}catch(e){window[name]=undefined;}},120000);if(s.parentNode)s.parentNode.removeChild(s);}
     var tm=setTimeout(function(){if(done)return;done=true;clean();rej(new Error("请求超时"));},ms||9000);
     window[name]=function(d){if(done)return;done=true;clean();res(d);};
     s.onerror=function(){if(done)return;done=true;clean();rej(new Error("网络错误"));};
@@ -556,10 +562,13 @@ function realPrevDay(){
 function lbPos(r){
   if(!r)return 1;
   var a=+r.lbc||0;
-  if(a>0)return a;
-  var d=+r.days||0,c=+r.ct||0;
-  if(c>0&&d>0&&c>=d)return c;
-  return 1;
+  /* lbc 不可全信：接口把前一交易日的池子重发时，lbc 还是那一天的旧值。
+     zttj 是“N 天 M 板”，只有 M≥N（天天涨停）才等于连板高度；
+     两边取大的，宁可把票剔少，不可把 3 板当成首板收进来。 */
+  var dd=+r.days||0,c=+r.ct||0;
+  var b=(c>0&&dd>0&&c>=dd)?c:0;
+  var v=(a>b?a:b);
+  return v>0?v:1;
 }
 function prevDate(ds){
   var t=new Date(+ds.slice(0,4),+ds.slice(4,6)-1,+ds.slice(6,8));
@@ -6928,6 +6937,18 @@ function renderYj2Core(d){
   for(var kod in mz){
     if((ztNow[kod]||0)>=3){delete mz[kod];droppedOld++;}
   }
+  /* 第二道身位校验：拿更前一交易日的涨停池再核一遍。
+     在更早那天已经涨停的票，昨天就至少是二板，不可能是今天的一进二。
+     拉取走后台，回来才剔，所以首屏可能先看到它，一秒内会自己消失。 */
+  var droppedPos=0,zyd0=d.zydate||"";
+  if(zyd0){
+    if(ZY2.date!==zyd0&&!ZY2.p)zy2Load(zyd0);
+    if(ZY2.date===zyd0&&ZY2.set){
+      for(var kp in mz){
+        if(ZY2.set[kp]){delete mz[kp];droppedPos++;}
+      }
+    }
+  }
   var secs=d.sectors||{};
   /* 竞价时段今日涨停池还没成形（9:25 前几乎为空），这时 secs 里一个板块都没有，
      “题材共振”和“板块前二”两项会恒为 0，一进二会被系统性地压低 26 分，
@@ -7008,8 +7029,8 @@ function renderYj2Core(d){
     stopHtml='<div style="margin:9px 12px;padding:8px 10px;border-radius:7px;background:rgba(255,180,32,.1);border:1px solid rgba(255,180,32,.45);font-size:11.5px;line-height:1.65;color:#ffd98a"><b>普涨日 · 次日晋级率最低</b>：'+esc(ohY.why.join("；"))+'。<br>昨日首板 '+Object.keys(mz).length+' 只，候选池比常态多几倍，但资金承接不过来。这种日子的一进二晋级率反而远低于 14% 的常值，竞价高开也多为出货窗口。只盯“封成比钻石以上 + 板块龙一”的，仓位不超两成。</div>'+stopHtml;
   }
   stopHtml+=earlyTip(stop);
-  if(droppedOld){
-    stopHtml='<div style="margin:9px 12px;padding:7px 9px;border-radius:7px;background:rgba(255,180,32,.08);border:1px solid rgba(255,180,32,.32);font-size:10.8px;line-height:1.65;color:#ffd98a">已剔除 '+droppedOld+' 只今天已在三板以上的票（昨日池混入了更早交易日的数据，它们不可能是今天的首板）。</div>'+stopHtml;
+  if(droppedOld+droppedPos>0){
+    stopHtml='<div style="margin:9px 12px;padding:7px 9px;border-radius:7px;background:rgba(255,180,32,.08);border:1px solid rgba(255,180,32,.32);font-size:10.8px;line-height:1.65;color:#ffd98a">已剔除 '+(droppedOld+droppedPos)+' 只身位不符的票：它们昨天已经不是首板（连板高度≥2，或出现在更早交易日的涨停池里），不可能是今天的一进二。</div>'+stopHtml;
   }
   /* 昨日池日期守门：数据日退了或用的本地缓存，整张表的身位都不可信。
      此时不把名单当买点，先告诉用户为什么。 */
@@ -9871,7 +9892,7 @@ function emJsonp(url,ms,tag){
     var name="emcb"+Math.random().toString(36).slice(2,8);
     var s=document.createElement("script");
     var done=false;
-    function clean(){clearTimeout(tid);try{delete window[name];}catch(e){window[name]=undefined;}if(s.parentNode)s.parentNode.removeChild(s);}
+    function clean(){clearTimeout(tid);window[name]=function(){};setTimeout(function(){try{delete window[name];}catch(e){window[name]=undefined;}},120000);if(s.parentNode)s.parentNode.removeChild(s);}
     var tid=setTimeout(function(){if(done)return;done=true;clean();rej(new Error((tag||"")+"超时"));},ms||9000);
     window[name]=function(d){if(done)return;done=true;clean();res(d);};
     s.onerror=function(){if(done)return;done=true;clean();rej(new Error((tag||"")+"网络错误"));};
@@ -12333,7 +12354,9 @@ function thsJsonp(url,fnName,ms){
     var done=false;
     function clean(){
       clearTimeout(tid);
-      try{delete window[fnName];}catch(e){window[fnName]=undefined;}
+      /* 回调名是同花顺网址里固定的，不能删：删了下次同名请求会被上一次的延时清理误删。
+         置成空函数就能接住迟到的脚本执行，不会报未定义。 */
+      window[fnName]=function(){};
       if(s.parentNode)s.parentNode.removeChild(s);
     }
     var tid=setTimeout(function(){if(done)return;done=true;clean();rej(new Error("同花顺请求超时"));},ms||8000);
@@ -12605,7 +12628,8 @@ function lhbJsonp(url,ms){
     var done=false;
     function clean(){
       clearTimeout(tid);
-      try{delete window[name];}catch(e){window[name]=undefined;}
+      window[name]=function(){};
+      setTimeout(function(){try{delete window[name];}catch(e){window[name]=undefined;}},120000);
       if(s.parentNode)s.parentNode.removeChild(s);
     }
     var tid=setTimeout(function(){if(done)return;done=true;clean();rej(new Error("龙虎榜请求超时"));},ms||10000);
@@ -13022,6 +13046,27 @@ function y2Get(){
 function y2Set(o){try{localStorage.setItem(Y2K_KEY,JSON.stringify(o));}catch(e){}}
 function y2Del(){try{localStorage.removeItem(Y2K_KEY);}catch(e){}}
 /* 只在 9:25 之后锁；当天已锁就直接返回。未达 68 分不锁（当天不做） */
+/* ===== 身位交叉校验：昨日池里“表面是首板”的票再核一遍 =====
+   判据：昨日已经是二板以上的票，必然也出现在再前一个交易日的涨停池里。
+   单看 lbc 挡不住——接口把旧日期的池子重发时，lbc 还是那天的值，
+   于是二板、三板票被标成首板收进一进二。多拉一份前一日的池子，成本只有一个请求。 */
+var ZY2={date:"",set:null,p:null};
+function zy2Load(ds){
+  if(!ds)return null;
+  if(ZY2.date===ds&&ZY2.p)return ZY2.p;
+  ZY2.date=ds;ZY2.set=null;
+  var pd3=prevDate(ds);
+  if(!pd3)return null;
+  ZY2.p=getJQ(ztUrl(pd3,500),9000).then(function(j){
+    var pool=(j&&j.data&&j.data.pool)||[],m={},i;
+    for(i=0;i<pool.length;i++)if(pool[i]&&pool[i].c)m[String(pool[i].c)]=1;
+    ZY2.set=m;
+    /* 取回来就重绘一次：首屏不等它，不让一个校验请求把整页拖慢 */
+    try{if(typeof DATA!=="undefined"&&DATA&&typeof renderYj2==="function")renderYj2(DATA);}catch(e){}
+    return m;
+  }).catch(function(){ZY2.set={};return {};});
+  return ZY2.p;
+}
 function y2Check(d,list){
   var ds=bpkDate(),cur=y2Get();
   if(cur&&cur.date===ds)return cur;
@@ -13049,6 +13094,8 @@ function y2Check(d,list){
       ok:!!(best&&best.fin>=68)});
   }catch(eD){}
   if(!best||best.fin<68)return cur;
+  /* 身位不对的一律不锁：宁可空仓，也不锁一条按错身位算出来的单子 */
+  if(lbPos(best.y)>=2)return cur;
   var rec={date:ds,code:best.o.code,name:best.o.name,ind:best.o.ind||"",
     lb:lbPos(best.y)+1,fin:best.fin,bp:+best.o.bp||0,lbv:+best.o.lb||0,zyDate:zyd,yPos:lbPos(best.y),
     at:nowHMS(),late:(t>580),fromSnap:(t>=570),snapAt:((bidSnapGet()||{}).at||""),tags:(best.le&&best.le.tags)?best.le.tags:[]};
@@ -13173,22 +13220,26 @@ function y2Card(rec,D){
       var rpY=realPrevDay();
       if(rpY&&rec.zyDate&&rec.zyDate!==rpY){
         badY2="锁定时用的昨日池是 "+dtShow(rec.zyDate)+"，不是真实上一交易日 "+dtShow(rpY);
-      }else if(D&&D.zty&&rpY&&D.zydate===rpY){
-        for(var iy=0;iy<D.zty.length;iy++){
-          var ry=D.zty[iy];
-          if(ry&&ry.code===rec.code){posY2=lbPos(ry);break;}
+      }else{
+        if(D&&D.zty&&rpY&&D.zydate===rpY){
+          for(var iy=0;iy<D.zty.length;iy++){
+            var ry=D.zty[iy];
+            if(ry&&ry.code===rec.code){posY2=lbPos(ry);break;}
+          }
         }
-        if(posY2>=2)badY2="它在 "+dtShow(rpY)+" 已经是 "+posY2+" 板，今天是二进三，不是一进二";
+        if(!posY2&&rec.yPos)posY2=+rec.yPos;
+        if(!posY2&&ZY2.set&&ZY2.set[rec.code])posY2=2;
+        if(posY2>=2)badY2="它在 "+dtShow(rpY||rec.zyDate||"")+" 已经是 "+posY2+" 板，今天该衔接"+posY2+"进"+(posY2+1)+"，不是一进二";
       }
     }catch(eB){}
     var bdC=badY2?"#f05a52":"#2ecc71",bdB=badY2?"rgba(240,90,82,.5)":"rgba(46,204,113,.5)",bdG=badY2?"rgba(240,90,82,.08)":"rgba(46,204,113,.08)";
     h+='<div style="margin:9px 12px;padding:9px 10px;border-radius:9px;border:1px solid '+bdB+';background:'+bdG+'">';
     h+='<div style="font-size:10.5px;color:'+bdC+';font-weight:800;margin-bottom:4px">一进二'+(badY2?'锁定作废':'今日已锁定')+' · '+esc(rec.at||"--")+' · '+(badY2?'身位不对，不要按它买':'全天不变')+'</div>';
-    if(badY2)h+='<div style="font-size:10.5px;color:#ffd98a;line-height:1.7;margin-bottom:4px">'+esc(badY2)+'。这条是昨日池日期取错造成的，已按真实身位判为无效，今天不要再按它下单。</div>';
-    h+='<div style="font-size:13.5px;font-weight:800">'+esc(rec.name)+' <span style="color:#ffcf4d;font-size:10.5px">'+rec.lb+'板目标</span> <span style="color:var(--dim);font-size:10.5px;font-weight:400">'+esc(rec.ind||"")+' 晋级分 '+rec.fin+'</span></div>';
+    if(badY2)h+='<div style="font-size:10.5px;color:#ffd98a;line-height:1.7;margin-bottom:4px">'+esc(badY2)+'。一进二只接力真首板，身位错了整条逻辑都不成立，这条不要拿去买。</div>';
+    h+='<div style="font-size:13.5px;font-weight:800">'+esc(rec.name)+' '+(badY2?'<span style="color:#f05a52;font-size:10.5px">身位不符 · 不是一进二</span>':'<span style="color:#ffcf4d;font-size:10.5px">'+rec.lb+'板目标</span>')+' <span style="color:var(--dim);font-size:10.5px;font-weight:400">'+esc(rec.ind||"")+' 晋级分 '+rec.fin+'</span></div>';
     if(rec.tags&&rec.tags.length)h+='<div style="font-size:9.5px;color:#ffcf4d;margin-top:2px">'+esc(rec.tags.join("·"))+'</div>';
     h+='<div style="font-size:11px;color:#b8c6dd;line-height:1.75;margin-top:5px">';
-    if(badY2){h+='<span style="color:#f05a52">买点：</span>本单作废，不执行。它的真实身位已是'+(posY2>=2?posY2+'板':'连板')+'，按二进三处理，别当首板接力<br>';}
+    if(badY2){h+='<span style="color:#f05a52">买点：</span>本单作废，不执行。它的真实身位已是'+(posY2>=2?posY2+'板（今天衔接'+(posY2+1)+'板）':'连板')+'，这个位置不归一进二管，别当首板接力<br>';}
     else h+='<span style="color:#2ecc71">买点：</span>'+y2BuyWhen(rec)+'<br>';
     h+='<span style="color:#ff9f43">卖点：</span>'+y2SellRule(rec)+'</div>';
     h+='<div style="text-align:right;margin-top:4px"><span data-y2del="1" style="font-size:10px;color:var(--dim)">清掉这条记录</span></div>';
